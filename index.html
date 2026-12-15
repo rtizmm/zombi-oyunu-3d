@@ -43,6 +43,13 @@
           <div class="currency-badge kill-badge">💀 <span id="kill-count">0</span> <span class="badge-unit">ZOMBİ</span></div>
           <div id="active-buff-badge" class="currency-badge buff-badge hidden"><span id="active-buff-text">ADRENALİN</span></div>
         </div>
+        <div id="coop-hud" class="coop-hud hidden">
+          <div class="coop-head">
+            <span>ODA <strong id="coop-room-code">----</strong></span>
+            <span id="coop-ping" class="coop-ping"></span>
+          </div>
+          <div id="coop-teammates" class="coop-teammates"></div>
+        </div>
       </div>
 
       <!-- Top Center: Wave, Boss HP & Combo -->
@@ -190,6 +197,28 @@
         <div class="class-picker-label">SINIF</div>
         <div id="start-class-picker" class="class-picker"></div>
 
+        <!-- Online Co-op Bar (PeerJS WebRTC, up to 4 players) -->
+        <div class="online-panel">
+          <div class="online-head">ONLİNE CO-OP (4 KİŞİ)</div>
+          <div id="online-controls" class="online-row">
+            <input id="inp-name" class="online-input name-inp" type="text" maxlength="14" placeholder="İsim" />
+            <button id="btn-host" class="online-btn host-btn" type="button">Oda Kur</button>
+            <input id="inp-code" class="online-input code-inp" type="text" maxlength="6" placeholder="Oda Kodu" />
+            <button id="btn-join" class="online-btn join-btn" type="button">Katıl</button>
+          </div>
+          <div id="online-lobby" class="lobby-box hidden">
+            <div class="lobby-top">
+              <span class="lobby-code-wrap">ODA: <strong id="lobby-code">----</strong></span>
+              <div class="lobby-actions">
+                <button id="btn-copy-link" class="online-btn small-btn" type="button">Link Kopyala</button>
+                <button id="btn-leave-room" class="online-btn leave-btn small-btn" type="button">Ayrıl</button>
+              </div>
+            </div>
+            <div id="lobby-players" class="lobby-players"></div>
+          </div>
+          <div id="net-status" class="net-status hidden"></div>
+        </div>
+
         <div class="best-record" id="start-highscore">Rekor: 0</div>
 
         <div id="loading-status" class="loading-status">Yükleniyor...</div>
@@ -257,6 +286,7 @@
 
   <script src="js/audio.js"></script>
   <script src="js/data.js"></script>
+  <script src="js/net.js"></script>
   <script type="module" src="js/game3d.js"></script>
 </body>
 </html>

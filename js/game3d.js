@@ -17,6 +17,13 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
     const ZOMBIE_TYPES = window.ZOMBIE_TYPES;
     const MAP_DATA = window.MAP_DATA;
     const SFX = window.SFX;
+    const Net = window.Net;
+    const PLAYER_COLORS = window.PLAYER_COLORS || [
+        { hex: 0x3b82f6, css: '#60a5fa' },
+        { hex: 0x10b981, css: '#34d399' },
+        { hex: 0xf59e0b, css: '#fbbf24' },
+        { hex: 0xa855f7, css: '#c084fc' }
+    ];
 
     const HIGH_SCORE_KEY = 'siginak3d_best_score';
     const EYE_HEIGHT = 1.66;
@@ -101,7 +108,22 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         goKills: document.getElementById('go-kills'),
         goScore: document.getElementById('go-score'),
         goBest: document.getElementById('go-best'),
-        btnRestart: document.getElementById('btn-restart')
+        btnRestart: document.getElementById('btn-restart'),
+        inpName: document.getElementById('inp-name'),
+        btnHost: document.getElementById('btn-host'),
+        inpCode: document.getElementById('inp-code'),
+        btnJoin: document.getElementById('btn-join'),
+        onlineControls: document.getElementById('online-controls'),
+        onlineLobby: document.getElementById('online-lobby'),
+        lobbyCode: document.getElementById('lobby-code'),
+        btnCopyLink: document.getElementById('btn-copy-link'),
+        btnLeaveRoom: document.getElementById('btn-leave-room'),
+        lobbyPlayers: document.getElementById('lobby-players'),
+        netStatus: document.getElementById('net-status'),
+        coopHud: document.getElementById('coop-hud'),
+        coopRoomCode: document.getElementById('coop-room-code'),
+        coopPing: document.getElementById('coop-ping'),
+        coopTeammates: document.getElementById('coop-teammates')
     };
 
     const radarCtx = dom.radarCanvas.getContext('2d');
@@ -509,6 +531,8 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
     scene.add(barricadeGroup);
     const dynamicGroup = new THREE.Group();
     scene.add(dynamicGroup);
+    const remoteGroup = new THREE.Group();
+    scene.add(remoteGroup);
     const decalGroup = new THREE.Group();
     decalGroup.userData.noAO = true;
     scene.add(decalGroup);
@@ -701,8 +725,13 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 
         assetsLoaded = true;
         dom.loadingStatus.textContent = `Hazır`;
-        dom.btnStart.disabled = false;
-        dom.btnStart.textContent = 'BAŞLA';
+        if (Net && Net.mode === 'client') {
+            dom.btnStart.disabled = true;
+            dom.btnStart.textContent = 'ODA SAHİBİ BEKLENİYOR';
+        } else {
+            dom.btnStart.disabled = false;
+            dom.btnStart.textContent = Net && Net.mode === 'host' ? `BAŞLA (${Net.lobbyPlayers.length}/4)` : 'BAŞLA';
+        }
     }
 
     // ---------------------------------------------------------
@@ -1160,10 +1189,127 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         state.tracers = [];
     }
 
-    function startNewGame() {
+    // ---------------------------------------------------------
+    // 3D Co-op Remote Player Avatars & Network Sync State
+    // ---------------------------------------------------------
+    const remotePlayers = new Map(); // id -> { id, name, colorIdx, classId, x, z, tx, tz, yaw, tyaw, hp, maxHp, alive, flashlight, weapon, mesh, beam }
+    let netSyncTimer = 0;
+    let clientRemoteFireMeshes = [];
+    let clientRemoteTurretMeshes = [];
+    let clientRemoteCrateMeshes = [];
+
+    function makeNameSprite(name, colorCss) {
+        const c = document.createElement('canvas');
+        c.width = 256; c.height = 64;
+        const g = c.getContext('2d');
+        g.fillStyle = 'rgba(10, 14, 22, 0.78)';
+        g.fillRect(12, 12, 232, 40);
+        g.strokeStyle = colorCss;
+        g.lineWidth = 3;
+        g.strokeRect(12, 12, 232, 40);
+        g.fillStyle = '#ffffff';
+        g.font = 'bold 24px system-ui, sans-serif';
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        g.fillText(name, 128, 33);
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+        sp.scale.set(1.1, 0.28, 1);
+        sp.position.set(0, 2.08, 0);
+        sp.userData.noAO = true;
+        return sp;
+    }
+
+    function createRemoteAvatar(info) {
+        const colInfo = PLAYER_COLORS[info.colorIdx % PLAYER_COLORS.length] || PLAYER_COLORS[0];
+        const grp = new THREE.Group();
+        const vestMat = new THREE.MeshStandardMaterial({ color: colInfo.hex, roughness: 0.65, metalness: 0.15 });
+        const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e242c, roughness: 0.78, metalness: 0.1 });
+        const skinMat = new THREE.MeshStandardMaterial({ color: 0xc99c7a, roughness: 0.7 });
+
+        const legL = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.78, 0.18), darkMat);
+        legL.position.set(-0.11, 0.39, 0);
+        const legR = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.78, 0.18), darkMat);
+        legR.position.set(0.11, 0.39, 0);
+        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.66, 0.26), vestMat);
+        torso.position.set(0, 1.09, 0);
+        const head = new THREE.Mesh(new THREE.SphereGeometry(0.155, 12, 10), skinMat);
+        head.position.set(0, 1.58, 0);
+        const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.168, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.55), vestMat);
+        helmet.position.set(0, 1.61, 0);
+        const armL = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.42, 0.12), darkMat);
+        armL.position.set(-0.26, 1.24, -0.18);
+        armL.rotation.x = Math.PI / 2.3;
+        const armR = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.42, 0.12), darkMat);
+        armR.position.set(0.26, 1.24, -0.18);
+        armR.rotation.x = Math.PI / 2.3;
+        const gunBox = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.08, 0.44), new THREE.MeshStandardMaterial({ color: 0x2b313a, metalness: 0.85, roughness: 0.3 }));
+        gunBox.position.set(0.12, 1.26, -0.44);
+
+        const beam = new THREE.Mesh(
+            new THREE.ConeGeometry(1.4, 7.2, 14, 1, true),
+            makeVolumetricConeMaterial(0xfff0d0, 0.05)
+        );
+        beam.rotation.x = Math.PI / 2;
+        beam.position.set(0.12, 1.26, -4.1);
+        beam.userData.noAO = true;
+
+        const nameSprite = makeNameSprite(info.name || 'Oyuncu', colInfo.css);
+        for (const m of [legL, legR, torso, head, helmet, armL, armR, gunBox]) {
+            m.castShadow = true;
+            m.receiveShadow = true;
+            grp.add(m);
+        }
+        grp.add(beam, nameSprite);
+        remoteGroup.add(grp);
+        return { grp, beam };
+    }
+
+    function ensureRemotePlayer(info) {
+        if (remotePlayers.has(info.id)) return remotePlayers.get(info.id);
+        const { grp, beam } = createRemoteAvatar(info);
+        const rp = {
+            id: info.id,
+            name: info.name || 'Oyuncu',
+            colorIdx: info.colorIdx || 0,
+            classId: info.classId || 'commando',
+            x: info.x ?? 1.2,
+            z: info.z ?? 2.6,
+            tx: info.x ?? 1.2,
+            tz: info.z ?? 2.6,
+            yaw: info.yaw ?? 0,
+            tyaw: info.yaw ?? 0,
+            hp: info.hp ?? 100,
+            maxHp: info.maxHp ?? 100,
+            alive: info.alive !== false,
+            flashlight: info.flashlight !== false,
+            weapon: info.weapon || 'pistol',
+            mesh: grp,
+            beam
+        };
+        grp.position.set(rp.x, 0, rp.z);
+        remotePlayers.set(info.id, rp);
+        return rp;
+    }
+
+    function clearRemotePlayers() {
+        for (const rp of remotePlayers.values()) remoteGroup.remove(rp.mesh);
+        remotePlayers.clear();
+    }
+
+    function startNewGame(fromNet = false) {
         if (!assetsLoaded) return;
+        if (Net.mode === 'client' && !fromNet) return;
         SFX.init();
         clearDynamicObjects();
+        clearRemotePlayers();
+        for (const m of clientRemoteFireMeshes) dynamicGroup.remove(m);
+        for (const m of clientRemoteTurretMeshes) dynamicGroup.remove(m);
+        for (const m of clientRemoteCrateMeshes) dynamicGroup.remove(m);
+        clientRemoteFireMeshes = [];
+        clientRemoteTurretMeshes = [];
+        clientRemoteCrateMeshes = [];
 
         const cls = CLASSES_DATA[selectedClassId] || CLASSES_DATA.commando;
         state.wave = 1;
@@ -1180,13 +1326,24 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         state.damageFlash = 0;
         state.screenShake = 0;
 
+        // Assign non-overlapping spawn slot for up to 4 co-op players
+        const spawnSlots = [
+            { x: 2.0, z: 2.2, yaw: 0.22 },
+            { x: 3.4, z: 2.6, yaw: 0.35 },
+            { x: 1.5, z: 3.6, yaw: 0.15 },
+            { x: 3.2, z: 3.8, yaw: 0.28 }
+        ];
+        const myLobbyIdx = Math.max(0, Net.lobbyPlayers.findIndex((lp) => lp.id === Net.myId));
+        const sp = spawnSlots[myLobbyIdx % spawnSlots.length];
+
         const p = state.player;
-        p.x = 2.0;
-        p.z = 2.2;
-        p.yaw = 0.22;
+        p.x = sp.x;
+        p.z = sp.z;
+        p.yaw = sp.yaw;
         p.pitch = -0.04;
         p.hp = cls.hp;
         p.maxHp = cls.hp;
+        p.downed = false;
         p.dashEnergy = 100;
         p.dashCd = 0;
         p.meleeCd = 0;
@@ -1206,6 +1363,20 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         p.upgrades = { damage: 0, reload: 0, maxHp: 0, speed: 0, barricade: 0 };
         p.classData = cls;
 
+        // Spawn remote teammates in 3D if online
+        if (Net.mode !== 'solo') {
+            Net.lobbyPlayers.forEach((lp, idx) => {
+                if (lp.id !== Net.myId) {
+                    const rsp = spawnSlots[idx % spawnSlots.length];
+                    ensureRemotePlayer({ ...lp, x: rsp.x, z: rsp.z, yaw: rsp.yaw, hp: (CLASSES_DATA[lp.classId] || CLASSES_DATA.commando).hp, maxHp: (CLASSES_DATA[lp.classId] || CLASSES_DATA.commando).hp, alive: true });
+                }
+            });
+            dom.coopHud.classList.remove('hidden');
+            dom.coopRoomCode.textContent = Net.roomCode || '----';
+        } else {
+            dom.coopHud.classList.add('hidden');
+        }
+
         initAmmoForAllWeapons();
         buildBarricades();
         rebuildGridCosts();
@@ -1224,7 +1395,12 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         state.phase = 'playing';
         renderHotbar();
         updateHud();
-        beginWave(1);
+        if (Net.mode === 'host' && !fromNet) {
+            Net.broadcast({ t: state.phase === 'gameover' ? 'restart' : 'start', wave: 1 });
+        }
+        if (Net.mode !== 'client') {
+            beginWave(1);
+        }
         requestPointerLockSafe();
     }
 
@@ -1281,10 +1457,17 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         // Banner & audio
         SFX.waveStart();
         if (isBloodMoon) SFX.bossRoar();
+        if (state.player.downed) {
+            state.player.downed = false;
+            state.player.hp = Math.ceil(state.player.maxHp * 0.5);
+        }
         showWaveBanner(
             isBloodMoon ? `KANLI AY — DALGA ${waveNum}` : `DALGA ${waveNum}`,
             isBloodMoon ? 'KASAP YAKLAŞIYOR' : `${q.length} düşman`
         );
+        if (Net.mode === 'host') {
+            Net.broadcast({ t: 'fx', list: [{ k: 'wave', wave: waveNum, total: q.length, isBloodMoon }] });
+        }
     }
 
     function showWaveBanner(title, sub) {
@@ -1508,6 +1691,22 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         } else if (headshot) {
             addKillFeed(`Kafadan Vuruş: ${z.cfg.name}${sourceLabel ? ' (' + sourceLabel + ')' : ''}`);
         }
+        if (Net.mode === 'host') {
+            Net.broadcast({
+                t: 'fx',
+                list: [{
+                    k: 'kill',
+                    scrap: Math.round((z.cfg.scrap + bonusScrap) * mult),
+                    score: Math.round(z.cfg.score * mult * (headshot ? 1.5 : 1)),
+                    zName: z.cfg.name,
+                    headshot,
+                    isBoss: !!z.cfg.isBoss,
+                    x: z.x,
+                    z: z.z,
+                    type: z.type
+                }]
+            });
+        }
     }
 
     function getMuzzleWorldPos() {
@@ -1612,14 +1811,31 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 
                     const dmg = getShotDamage(w.damage);
                     const kbDir = { x: dir.x, z: dir.z };
-                    damageZombie(zRef, dmg, isHead, kbDir, w.knockback, w.shortName);
+                    if (Net.mode === 'client') {
+                        flashZombie(zRef);
+                        Net.sendToHost({
+                            t: 'action',
+                            a: 'shootHit',
+                            zId: zRef.id,
+                            dmg,
+                            headshot: isHead,
+                            kbDir,
+                            kb: w.knockback,
+                            weapon: w.shortName,
+                            isTesla: !!w.isTesla,
+                            chainCount: w.chainCount || 0,
+                            chainRange: w.chainRange || 0
+                        });
+                    } else {
+                        damageZombie(zRef, dmg, isHead, kbDir, w.knockback, w.shortName);
+                    }
                     spawnParticles(h.point, isHead ? 0xfbbf24 : 0xb91c1c, 6, 3.8, 0.35);
 
                     anyHit = true;
                     if (isHead) anyHeadshot = true;
 
                     // Tesla chain lightning
-                    if (w.isTesla) {
+                    if (w.isTesla && Net.mode !== 'client') {
                         chainTeslaFrom(zRef, dmg * 0.72, w.chainCount, w.chainRange, hitZombies);
                     }
 
@@ -1637,6 +1853,27 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
             }
 
             spawnTracer(muzzlePos, endPt, w.color);
+            if (Net.mode === 'client') {
+                Net.sendToHost({
+                    t: 'action',
+                    a: 'tracer',
+                    from: [muzzlePos.x, muzzlePos.y, muzzlePos.z],
+                    to: [endPt.x, endPt.y, endPt.z],
+                    color: w.color,
+                    wid: w.id
+                });
+            } else if (Net.mode === 'host') {
+                Net.broadcast({
+                    t: 'fx',
+                    list: [{
+                        k: 'tracer',
+                        from: [muzzlePos.x, muzzlePos.y, muzzlePos.z],
+                        to: [endPt.x, endPt.y, endPt.z],
+                        color: w.color,
+                        wid: w.id
+                    }]
+                });
+            }
         }
 
         if (anyHit) {
@@ -1772,6 +2009,18 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         if (kind === 'grenade') p.grenades--;
         else p.molotovs--;
 
+        const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+        if (Net.mode === 'client') {
+            Net.sendToHost({
+                t: 'action',
+                a: 'throw',
+                kind,
+                pos: [p.x + dir.x * 0.5, EYE_HEIGHT - 0.15, p.z + dir.z * 0.5],
+                vel: [dir.x * 13.5, dir.y * 13.5 + 3.4, dir.z * 13.5]
+            });
+            updateHud();
+            return;
+        }
         const mesh = new THREE.Mesh(
             new THREE.SphereGeometry(0.11, 10, 10),
             new THREE.MeshStandardMaterial({
@@ -1779,7 +2028,6 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
                 emissive: kind === 'molotov' ? 0x7c2d12 : 0x000000
             })
         );
-        const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
         mesh.position.set(p.x + dir.x * 0.5, EYE_HEIGHT - 0.15, p.z + dir.z * 0.5);
         dynamicGroup.add(mesh);
 
@@ -1871,6 +2119,13 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         const tz = p.z - Math.cos(p.yaw) * 1.4;
         const pos = { x: tx, z: tz };
         resolveEntityCollisions(pos, 0.5, true);
+        if (Net.mode === 'client') {
+            Net.sendToHost({ t: 'action', a: 'turret', x: pos.x, z: pos.z, bonusAmmo: p.classData.turretBonusAmmo });
+            SFX.buy();
+            addKillFeed('Taret kuruldu', true);
+            updateHud();
+            return;
+        }
 
         const mesh = cloneModel(models.turret, false);
         mesh.position.set(pos.x, 0, pos.z);
@@ -1913,6 +2168,14 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         if (cls.id === 'commando') {
             state.adrenalineTimer = 6.5;
             addKillFeed('Adrenalin aktif', true);
+        } else if (Net.mode === 'client') {
+            if (cls.id === 'medic') {
+                p.hp = Math.min(p.maxHp, p.hp + 55);
+                addKillFeed('+55 Can', true);
+            } else {
+                addKillFeed(cls.abilityName, true);
+            }
+            Net.sendToHost({ t: 'action', a: 'ability', classId: cls.id, x: p.x, z: p.z, yaw: p.yaw });
         } else if (cls.id === 'engineer') {
             SFX.shockwave();
             for (const z of [...state.zombies]) {
@@ -2010,9 +2273,22 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         if (!ctx) return;
 
         if (ctx.type === 'crate') {
-            openSupplyCrate(ctx.obj);
+            if (Net.mode === 'client') {
+                const ci = state.crates.indexOf(ctx.obj);
+                Net.sendToHost({ t: 'action', a: 'crate', idx: ci });
+            } else {
+                openSupplyCrate(ctx.obj);
+            }
         } else if (ctx.type === 'entry') {
             const e = ctx.obj;
+            if (Net.mode === 'client') {
+                Net.sendToHost({ t: 'action', a: 'repair', entryId: e.id, mult: Math.round(state.player.classData.repairMult) });
+                state.scrap += state.player.classData.repairScrap;
+                state.score += 15;
+                SFX.repair();
+                updateHud();
+                return;
+            }
             e.planks = Math.min(e.maxPlanks, e.planks + Math.round(state.player.classData.repairMult));
             syncEntryMeshes(e);
             rebuildGridCosts();
@@ -2028,6 +2304,12 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
             state.scrap -= 25;
             state.generatorCd = 20;
             SFX.shockwave();
+            if (Net.mode === 'client') {
+                Net.sendToHost({ t: 'action', a: 'generator' });
+                addKillFeed('Jeneratör ateşlendi', true);
+                updateHud();
+                return;
+            }
             const gx = (ctx.obj.x1 + ctx.obj.x2) / 2;
             const gz = (ctx.obj.z1 + ctx.obj.z2) / 2;
             for (const z of [...state.zombies]) {
@@ -2069,8 +2351,9 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
     // Player Damage & Game Over
     // ---------------------------------------------------------
     function damagePlayer(amount) {
-        if (state.phase !== 'playing') return;
+        if (state.phase !== 'playing' && state.phase !== 'shop') return;
         const p = state.player;
+        if (p.downed) return;
         p.hp = Math.max(0, p.hp - amount);
         state.damageFlash = 0.65;
         state.screenShake = Math.max(state.screenShake, 0.45);
@@ -2078,6 +2361,17 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         updateHud();
 
         if (p.hp <= 0) {
+            if (Net.mode !== 'solo') {
+                const anyTeammateAlive = [...remotePlayers.values()].some((rp) => rp.alive);
+                if (anyTeammateAlive) {
+                    p.downed = true;
+                    addKillFeed('Düştün — sonraki dalgada kalkacaksın', true);
+                    return;
+                }
+            }
+            if (Net.mode === 'host') {
+                Net.broadcast({ t: 'gameover', wave: state.wave, kills: state.kills, score: state.score });
+            }
             triggerGameOver();
         }
     }
@@ -2190,6 +2484,9 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
                 cost: 55,
                 disabled: state.entries.every((e) => e.planks >= e.maxPlanks),
                 action: () => {
+                    if (Net.mode === 'client') {
+                        Net.sendToHost({ t: 'action', a: 'repairAll' });
+                    }
                     for (const e of state.entries) {
                         e.planks = e.maxPlanks;
                         syncEntryMeshes(e);
@@ -2277,6 +2574,7 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
             `;
             el.addEventListener('click', () => {
                 selectedClassId = id;
+                Net.changeClass(id);
                 renderClassPicker();
             });
             dom.startClassPicker.appendChild(el);
@@ -2447,6 +2745,15 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
             ctx.fill();
         }
 
+        // Remote Co-op Teammates on radar
+        for (const rp of remotePlayers.values()) {
+            const colInfo = PLAYER_COLORS[rp.colorIdx % PLAYER_COLORS.length] || PLAYER_COLORS[0];
+            ctx.fillStyle = rp.alive ? colInfo.css : '#64748b';
+            ctx.beginPath();
+            ctx.arc(toX(rp.x), toY(rp.z), 3.2, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
         // Player & look cone
         const px = toX(state.player.x);
         const py = toY(state.player.z);
@@ -2592,9 +2899,9 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
     }
 
     // Button Bindings
-    dom.btnStart.addEventListener('click', startNewGame);
-    dom.btnRestart.addEventListener('click', startNewGame);
-    dom.btnRestartPause.addEventListener('click', startNewGame);
+    dom.btnStart.addEventListener('click', () => startNewGame(false));
+    dom.btnRestart.addEventListener('click', () => startNewGame(false));
+    dom.btnRestartPause.addEventListener('click', () => startNewGame(false));
     dom.btnShop.addEventListener('click', openShop);
     dom.btnOpenShopInter.addEventListener('click', openShop);
     dom.btnCloseShop.addEventListener('click', closeShop);
@@ -2637,7 +2944,7 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         state.elapsed += dt;
         updateAtmosphere(dt);
 
-        if (state.phase === 'playing') {
+        if (state.phase === 'playing' || (state.phase === 'shop' && Net.mode !== 'solo')) {
             updatePlaying(dt);
         } else if (state.phase === 'start') {
             // Subtle idle camera orbit around safehouse exterior
@@ -2840,41 +3147,81 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
             state.placingViewmodel.rotation.y = p.meleeSwing * 2.2;
         }
 
-        // Flow field periodic refresh
-        state.flowTimer -= dt;
-        if (state.flowTimer <= 0) {
-            state.flowTimer = 0.25;
-            computeFlowField(p.x, p.z);
-        }
+        // Flow field, Wave Spawning & Authoritative Simulation (Solo & Host only; Clients sync from Host!)
+        if (Net.mode !== 'client') {
+            state.flowTimer -= dt;
+            if (state.flowTimer <= 0) {
+                state.flowTimer = 0.25;
+                computeFlowField(p.x, p.z);
+            }
 
-        // Wave Spawning & Progression
-        if (state.waveActive) {
-            if (state.spawnQueue.length > 0) {
-                state.spawnTimer -= dt;
-                if (state.spawnTimer <= 0) {
-                    const nextType = state.spawnQueue.shift();
-                    spawnZombie(nextType);
-                    state.spawnTimer = Math.max(0.45, 1.55 - state.wave * 0.07);
+            if (state.waveActive) {
+                if (state.spawnQueue.length > 0) {
+                    state.spawnTimer -= dt;
+                    if (state.spawnTimer <= 0) {
+                        const nextType = state.spawnQueue.shift();
+                        spawnZombie(nextType);
+                        state.spawnTimer = Math.max(0.45, 1.55 - state.wave * 0.07);
+                    }
+                } else if (state.zombies.length === 0) {
+                    state.waveActive = false;
+                    state.intermission = 14;
+                    SFX.waveClear();
+                    state.scrap += 45 + state.wave * 10;
+                    showWaveBanner(`DALGA ${state.wave} BİTTİ`, '[B] Tezgah • [Enter] Devam');
+                    if (Net.mode === 'host') {
+                        Net.broadcast({ t: 'fx', list: [{ k: 'waveClear', wave: state.wave, bonus: 45 + state.wave * 10 }] });
+                    }
                 }
-            } else if (state.zombies.length === 0) {
-                state.waveActive = false;
-                state.intermission = 14;
-                SFX.waveClear();
-                state.scrap += 45 + state.wave * 10;
-                showWaveBanner(`DALGA ${state.wave} BİTTİ`, '[B] Tezgah • [Enter] Devam');
+            } else if (state.intermission > 0) {
+                state.intermission -= dt;
+                if (state.intermission <= 0) {
+                    beginWave(state.wave + 1);
+                }
             }
-        } else if (state.intermission > 0) {
-            state.intermission -= dt;
-            if (state.intermission <= 0) {
-                beginWave(state.wave + 1);
+
+            updateZombies(dt);
+            updateTurrets(dt);
+            updateProjectiles(dt);
+            updateFirePools(dt);
+            updateCrates(dt);
+        } else {
+            // Client smooth interpolation of zombies synced from Host
+            for (const z of state.zombies) {
+                if (z.flashTimer > 0) {
+                    z.flashTimer -= dt;
+                    if (z.flashTimer <= 0) {
+                        z.root.traverse((n) => {
+                            if (n.isMesh && n.material && !Array.isArray(n.material) && n.material.emissive) {
+                                n.material.emissive.setHex(n.userData.origEmissiveHex || 0);
+                                n.material.emissiveIntensity = n.userData.origEmissiveInt || 0;
+                            }
+                        });
+                    }
+                }
+                if (z.tx !== undefined) {
+                    z.x += (z.tx - z.x) * Math.min(1, dt * 14);
+                    z.z += (z.tz - z.z) * Math.min(1, dt * 14);
+                }
+                z.root.position.set(z.x, 0, z.z);
+                if (z.tyaw !== undefined) z.root.rotation.y = z.tyaw;
+                const swing = Math.sin(z.animPhase || 0);
+                if (z.parts.legL) z.parts.legL.rotation.x = swing * 0.55;
+                if (z.parts.legR) z.parts.legR.rotation.x = -swing * 0.55;
+                if (z.parts.armL) z.parts.armL.rotation.x = -0.75 + Math.cos(z.animPhase || 0) * 0.25 - (z.attackAnim || 0) * 0.8;
+                if (z.parts.armR) z.parts.armR.rotation.x = -0.75 - Math.cos(z.animPhase || 0) * 0.25 - (z.attackAnim || 0) * 0.9;
             }
         }
 
-        updateZombies(dt);
-        updateTurrets(dt);
-        updateProjectiles(dt);
-        updateFirePools(dt);
-        updateCrates(dt);
+        // Interpolate 3D Remote Co-op Teammates & sync over WebRTC at 20Hz
+        for (const rp of remotePlayers.values()) {
+            rp.x += (rp.tx - rp.x) * Math.min(1, dt * 14);
+            rp.z += (rp.tz - rp.z) * Math.min(1, dt * 14);
+            rp.mesh.position.set(rp.x, rp.alive ? 0 : -0.85, rp.z);
+            rp.mesh.rotation.y = rp.tyaw;
+            if (rp.beam) rp.beam.visible = rp.alive && rp.flashlight;
+        }
+        updateNetSync(dt);
         updateFX(dt);
 
         // Context prompt
@@ -2921,9 +3268,23 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
                 }
             }
 
-            const distToPlayer = Math.hypot(p.x - z.x, p.z - z.z);
-            let lookTargetX = p.x;
-            let lookTargetZ = p.z;
+            // Target nearest alive player (Host or Co-op Teammate)
+            let targetX = p.x;
+            let targetZ = p.z;
+            let targetPeerId = 'host';
+            let distToPlayer = p.downed ? 999 : Math.hypot(p.x - z.x, p.z - z.z);
+            for (const rp of remotePlayers.values()) {
+                if (!rp.alive) continue;
+                const rd = Math.hypot(rp.x - z.x, rp.z - z.z);
+                if (rd < distToPlayer) {
+                    distToPlayer = rd;
+                    targetX = rp.x;
+                    targetZ = rp.z;
+                    targetPeerId = rp.id;
+                }
+            }
+            let lookTargetX = targetX;
+            let lookTargetZ = targetZ;
 
             if (blockedEntry) {
                 lookTargetX = blockedEntry.x;
@@ -2945,10 +3306,14 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
                 if (z.attackTimer <= 0) {
                     z.attackTimer = z.cfg.attackCd;
                     z.attackAnim = 1;
-                    damagePlayer(z.cfg.damage);
+                    if (targetPeerId === 'host') {
+                        damagePlayer(z.cfg.damage);
+                    } else if (Net.mode === 'host') {
+                        Net.sendTo(targetPeerId, { t: 'fx', list: [{ k: 'hurt', dmg: z.cfg.damage }] });
+                    }
                 }
             } else {
-                const dir = distToPlayer < 3.6 ? { x: p.x - z.x, z: p.z - z.z } : getFlowDirection(z.x, z.z);
+                const dir = distToPlayer < 4.5 ? { x: targetX - z.x, z: targetZ - z.z } : getFlowDirection(z.x, z.z);
                 const len = Math.hypot(dir.x, dir.z) || 1;
                 const nx = dir.x / len;
                 const nz = dir.z / len;
@@ -3189,6 +3554,503 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
                 state.splashes.splice(i, 1);
             }
         }
+    }
+
+    // ---------------------------------------------------------
+    // Online Co-op Networking Handlers & 20Hz State Sync
+    // ---------------------------------------------------------
+    function updateCoopHud() {
+        if (Net.mode === 'solo') return;
+        dom.coopRoomCode.textContent = Net.roomCode || '----';
+        dom.coopPing.textContent = Net.mode === 'client' && Net.pingMs > 0 ? `${Net.pingMs} ms` : (Net.mode === 'host' ? 'HOST' : '');
+        dom.coopTeammates.innerHTML = '';
+        for (const rp of remotePlayers.values()) {
+            const colInfo = PLAYER_COLORS[rp.colorIdx % PLAYER_COLORS.length] || PLAYER_COLORS[0];
+            const pct = rp.alive ? Math.max(0, Math.min(100, (rp.hp / (rp.maxHp || 100)) * 100)) : 0;
+            const row = document.createElement('div');
+            row.className = 'coop-row';
+            row.innerHTML = `
+                <span class="lp-dot" style="background:${colInfo.css}"></span>
+                <span class="coop-name">${rp.name}</span>
+                <div class="coop-bar"><div class="coop-fill${rp.alive ? '' : ' dead'}" style="width:${pct}%"></div></div>
+            `;
+            dom.coopTeammates.appendChild(row);
+        }
+    }
+
+    function updateNetSync(dt) {
+        if (Net.mode === 'solo') return;
+        netSyncTimer -= dt;
+        if (netSyncTimer > 0) return;
+        netSyncTimer = 0.05; // 20 Hz
+
+        const p = state.player;
+        if (Net.mode === 'client') {
+            Net.sendToHost({
+                t: 'input',
+                x: +p.x.toFixed(2),
+                z: +p.z.toFixed(2),
+                yaw: +p.yaw.toFixed(3),
+                hp: Math.ceil(p.hp),
+                maxHp: p.maxHp,
+                alive: !p.downed,
+                flashlight: state.flashlightOn,
+                weapon: p.activeWeapon
+            });
+            updateCoopHud();
+            return;
+        }
+
+        if (Net.mode === 'host') {
+            const playersSnap = [{
+                id: 'host',
+                name: Net.myName,
+                colorIdx: 0,
+                classId: selectedClassId,
+                x: +p.x.toFixed(2),
+                z: +p.z.toFixed(2),
+                yaw: +p.yaw.toFixed(3),
+                hp: Math.ceil(p.hp),
+                maxHp: p.maxHp,
+                alive: !p.downed,
+                flashlight: state.flashlightOn,
+                weapon: p.activeWeapon
+            }];
+            for (const rp of remotePlayers.values()) {
+                playersSnap.push({
+                    id: rp.id,
+                    name: rp.name,
+                    colorIdx: rp.colorIdx,
+                    classId: rp.classId,
+                    x: +rp.tx.toFixed(2),
+                    z: +rp.tz.toFixed(2),
+                    yaw: +rp.tyaw.toFixed(3),
+                    hp: rp.hp,
+                    maxHp: rp.maxHp,
+                    alive: rp.alive,
+                    flashlight: rp.flashlight,
+                    weapon: rp.weapon
+                });
+            }
+
+            Net.broadcast({
+                t: 'state',
+                wave: state.wave,
+                waveActive: state.waveActive,
+                intermission: +state.intermission.toFixed(1),
+                spawnLeft: state.spawnQueue.length,
+                entries: state.entries.map((e) => e.planks),
+                players: playersSnap,
+                zombies: state.zombies.map((z) => ({
+                    id: z.id,
+                    type: z.type,
+                    x: +z.x.toFixed(2),
+                    z: +z.z.toFixed(2),
+                    yaw: +z.root.rotation.y.toFixed(2),
+                    hp: Math.ceil(z.hp),
+                    maxHp: z.maxHp,
+                    anim: +z.animPhase.toFixed(2),
+                    atk: +z.attackAnim.toFixed(2)
+                })),
+                turrets: state.turrets.map((t) => ({ x: +t.x.toFixed(2), z: +t.z.toFixed(2), yaw: +t.head.rotation.y.toFixed(2) })),
+                crates: state.crates.map((c) => ({ x: +c.x.toFixed(2), y: +c.y.toFixed(2), z: +c.z.toFixed(2) })),
+                firePools: state.firePools.map((fp) => ({ x: +fp.x.toFixed(2), z: +fp.z.toFixed(2), r: fp.radius }))
+            });
+            updateCoopHud();
+        }
+    }
+
+    function applyHostSnapshotOnClient(snap) {
+        if (Net.mode !== 'client' || state.phase === 'start' || state.phase === 'gameover') return;
+        state.wave = snap.wave;
+        state.waveActive = snap.waveActive;
+        state.intermission = snap.intermission || 0;
+        dom.bloodMoonTag.classList.toggle('hidden', snap.wave % 5 !== 0);
+
+        // Sync barricades
+        if (Array.isArray(snap.entries)) {
+            for (let i = 0; i < state.entries.length && i < snap.entries.length; i++) {
+                if (state.entries[i].planks !== snap.entries[i]) {
+                    state.entries[i].planks = snap.entries[i];
+                    syncEntryMeshes(state.entries[i]);
+                }
+            }
+        }
+
+        // Sync remote teammates (exclude self)
+        const seenPlayers = new Set();
+        for (const sp of snap.players || []) {
+            if (sp.id === Net.myId) continue;
+            seenPlayers.add(sp.id);
+            const rp = ensureRemotePlayer(sp);
+            rp.tx = sp.x;
+            rp.tz = sp.z;
+            rp.tyaw = sp.yaw;
+            rp.hp = sp.hp;
+            rp.maxHp = sp.maxHp;
+            rp.alive = sp.alive;
+            rp.flashlight = sp.flashlight;
+        }
+        for (const [pid, rp] of remotePlayers.entries()) {
+            if (!seenPlayers.has(pid)) {
+                remoteGroup.remove(rp.mesh);
+                remotePlayers.delete(pid);
+            }
+        }
+
+        // Sync zombies cleanly by ID
+        const zById = new Map(state.zombies.map((z) => [z.id, z]));
+        const seenZ = new Set();
+        for (const sz of snap.zombies || []) {
+            seenZ.add(sz.id);
+            let z = zById.get(sz.id);
+            if (!z) {
+                const cfg = ZOMBIE_TYPES[sz.type] || ZOMBIE_TYPES.walker;
+                const tpl = models[`zombie_${sz.type}`] || models.zombie_walker;
+                const root = cloneModel(tpl, true);
+                root.position.set(sz.x, 0, sz.z);
+                dynamicGroup.add(root);
+                z = {
+                    id: sz.id,
+                    type: sz.type,
+                    cfg,
+                    root,
+                    parts: {
+                        torso: root.getObjectByName('Torso'),
+                        head: root.getObjectByName('Head'),
+                        armL: root.getObjectByName('ArmL'),
+                        armR: root.getObjectByName('ArmR'),
+                        legL: root.getObjectByName('LegL'),
+                        legR: root.getObjectByName('LegR')
+                    },
+                    x: sz.x, z: sz.z, tx: sz.x, tz: sz.z, tyaw: sz.yaw,
+                    hp: sz.hp, maxHp: sz.maxHp, animPhase: sz.anim, attackAnim: sz.atk, flashTimer: 0
+                };
+                root.traverse((n) => {
+                    if (n.isMesh) {
+                        n.userData.zombieRef = z;
+                        n.userData.isHead = n.name === 'Head' || (n.parent && n.parent.name === 'Head');
+                        if (n.material && !Array.isArray(n.material)) {
+                            n.userData.origEmissiveHex = n.material.emissive ? n.material.emissive.getHex() : 0;
+                            n.userData.origEmissiveInt = n.material.emissiveIntensity || 0;
+                        }
+                    }
+                });
+                state.zombies.push(z);
+            } else {
+                z.tx = sz.x; z.tz = sz.z; z.tyaw = sz.yaw;
+                z.hp = sz.hp; z.maxHp = sz.maxHp;
+                z.animPhase = sz.anim; z.attackAnim = sz.atk;
+            }
+        }
+        for (let i = state.zombies.length - 1; i >= 0; i--) {
+            if (!seenZ.has(state.zombies[i].id)) {
+                dynamicGroup.remove(state.zombies[i].root);
+                state.zombies.splice(i, 1);
+            }
+        }
+
+        // Sync dummy spawnQueue length for HUD counter
+        state.spawnQueue.length = snap.spawnLeft || 0;
+
+        // Sync turrets visuals
+        const tSnap = snap.turrets || [];
+        while (clientRemoteTurretMeshes.length < tSnap.length) {
+            const tm = cloneModel(models.turret, false);
+            dynamicGroup.add(tm);
+            clientRemoteTurretMeshes.push(tm);
+        }
+        while (clientRemoteTurretMeshes.length > tSnap.length) {
+            dynamicGroup.remove(clientRemoteTurretMeshes.pop());
+        }
+        state.turrets = tSnap.map((ts, idx) => {
+            const m = clientRemoteTurretMeshes[idx];
+            m.position.set(ts.x, 0, ts.z);
+            const h = m.getObjectByName('TurretHead');
+            if (h) h.rotation.y = ts.yaw;
+            return { x: ts.x, z: ts.z };
+        });
+
+        // Sync crates visuals
+        const cSnap = snap.crates || [];
+        while (clientRemoteCrateMeshes.length < cSnap.length) {
+            const cm = cloneModel(models.crate, false);
+            dynamicGroup.add(cm);
+            clientRemoteCrateMeshes.push(cm);
+        }
+        while (clientRemoteCrateMeshes.length > cSnap.length) {
+            dynamicGroup.remove(clientRemoteCrateMeshes.pop());
+        }
+        state.crates = cSnap.map((cs, idx) => {
+            const m = clientRemoteCrateMeshes[idx];
+            m.position.set(cs.x, cs.y, cs.z);
+            return { x: cs.x, y: cs.y, z: cs.z, mesh: m };
+        });
+
+        // Sync fire pools visuals
+        const fSnap = snap.firePools || [];
+        while (clientRemoteFireMeshes.length < fSnap.length) {
+            const fm = new THREE.Mesh(
+                new THREE.PlaneGeometry(6.4, 6.4),
+                new THREE.MeshBasicMaterial({ map: firePoolTex, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false })
+            );
+            fm.rotation.x = -Math.PI / 2;
+            dynamicGroup.add(fm);
+            clientRemoteFireMeshes.push(fm);
+        }
+        while (clientRemoteFireMeshes.length > fSnap.length) {
+            dynamicGroup.remove(clientRemoteFireMeshes.pop());
+        }
+        fSnap.forEach((fs, idx) => {
+            clientRemoteFireMeshes[idx].position.set(fs.x, 0.04, fs.z);
+        });
+    }
+
+    function setNetStatus(msg, cls = 'info') {
+        if (!msg) {
+            dom.netStatus.classList.add('hidden');
+            return;
+        }
+        dom.netStatus.textContent = msg;
+        dom.netStatus.className = `net-status ${cls}`;
+    }
+
+    function renderLobbyUI(players, code, isHost) {
+        dom.onlineControls.classList.add('hidden');
+        dom.onlineLobby.classList.remove('hidden');
+        dom.lobbyCode.textContent = code || '----';
+        dom.lobbyPlayers.innerHTML = '';
+        for (const lp of players) {
+            const colInfo = PLAYER_COLORS[lp.colorIdx % PLAYER_COLORS.length] || PLAYER_COLORS[0];
+            const clsData = CLASSES_DATA[lp.classId] || CLASSES_DATA.commando;
+            const chip = document.createElement('div');
+            chip.className = 'lobby-player';
+            chip.innerHTML = `<span class="lp-dot" style="background:${colInfo.css}"></span><span>${lp.name}</span><span>${clsData.icon}</span>${lp.isHost ? '<span style="color:#fbbf24">★</span>' : ''}`;
+            dom.lobbyPlayers.appendChild(chip);
+        }
+        if (isHost) {
+            dom.btnStart.disabled = !assetsLoaded;
+            dom.btnStart.textContent = assetsLoaded ? `BAŞLA (${players.length}/4)` : 'YÜKLENİYOR';
+        } else {
+            dom.btnStart.disabled = true;
+            dom.btnStart.textContent = 'ODA SAHİBİ BEKLENİYOR';
+        }
+    }
+
+    function resetLobbyUI() {
+        dom.onlineLobby.classList.add('hidden');
+        dom.onlineControls.classList.remove('hidden');
+        dom.coopHud.classList.add('hidden');
+        if (assetsLoaded) {
+            dom.btnStart.disabled = false;
+            dom.btnStart.textContent = 'BAŞLA';
+        }
+    }
+
+    // Bind Online Lobby Controls & Net Callbacks
+    if (Net) {
+        dom.inpName.value = Net.myName;
+        selectedClassId = Net.myClass || 'commando';
+        const urlCode = new URLSearchParams(window.location.search).get('oda');
+        if (urlCode) dom.inpCode.value = urlCode.toUpperCase();
+
+        dom.btnHost.addEventListener('click', () => {
+            Net.setClass(selectedClassId);
+            Net.hostRoom(dom.inpName.value);
+        });
+        dom.btnJoin.addEventListener('click', () => {
+            Net.setClass(selectedClassId);
+            Net.joinRoom(dom.inpCode.value, dom.inpName.value);
+        });
+        dom.btnCopyLink.addEventListener('click', () => {
+            const url = `${window.location.origin}${window.location.pathname}?oda=${Net.roomCode}`;
+            navigator.clipboard?.writeText(url).catch(() => {});
+            dom.btnCopyLink.textContent = 'Kopyalandı';
+            setTimeout(() => { dom.btnCopyLink.textContent = 'Link Kopyala'; }, 1600);
+        });
+        dom.btnLeaveRoom.addEventListener('click', () => {
+            Net.disconnect();
+            clearRemotePlayers();
+            resetLobbyUI();
+            setNetStatus('', 'info');
+        });
+
+        Net.on('status', (msg, type) => setNetStatus(msg, type));
+        Net.on('lobby', (players, code, isHost) => renderLobbyUI(players, code, isHost));
+        Net.on('playerJoin', (info) => {
+            if (state.phase === 'playing' || state.phase === 'shop') {
+                ensureRemotePlayer(info);
+                Net.sendTo(info.id, { t: 'start', wave: state.wave });
+                addKillFeed(`${info.name} katıldı`, true);
+            }
+        });
+        Net.on('playerLeave', (info) => {
+            const rp = remotePlayers.get(info.id);
+            if (rp) {
+                remoteGroup.remove(rp.mesh);
+                remotePlayers.delete(info.id);
+                addKillFeed(`${info.name} ayrıldı`);
+            }
+        });
+        Net.on('gameStart', () => startNewGame(true));
+        Net.on('restart', () => startNewGame(true));
+        Net.on('state', (snap) => applyHostSnapshotOnClient(snap));
+        Net.on('gameover', (msg) => {
+            state.wave = msg.wave || state.wave;
+            triggerGameOver();
+        });
+        Net.on('hostDisconnected', () => {
+            clearRemotePlayers();
+            resetLobbyUI();
+            state.phase = 'start';
+            releasePointerLockSafe();
+            dom.hud.classList.add('hidden');
+            dom.shopScreen.classList.add('hidden');
+            dom.pauseScreen.classList.add('hidden');
+            dom.gameoverScreen.classList.add('hidden');
+            dom.startScreen.classList.remove('hidden');
+            setNetStatus('Oda sahibi ayrıldı.', 'error');
+        });
+
+        // Host receives Client pose & actions
+        Net.on('clientInput', (peerId, msg) => {
+            const lp = Net.lobbyPlayers.find((x) => x.id === peerId);
+            if (!lp) return;
+            const rp = ensureRemotePlayer(lp);
+            rp.tx = msg.x; rp.tz = msg.z; rp.tyaw = msg.yaw;
+            rp.hp = msg.hp; rp.maxHp = msg.maxHp;
+            rp.alive = msg.alive; rp.flashlight = msg.flashlight; rp.weapon = msg.weapon;
+        });
+
+        Net.on('clientAction', (peerId, msg) => {
+            if (Net.mode !== 'host') return;
+            if (msg.a === 'shootHit') {
+                const z = state.zombies.find((item) => item.id === msg.zId);
+                if (z) {
+                    damageZombie(z, msg.dmg, msg.headshot, msg.kbDir, msg.kb, msg.weapon);
+                    if (msg.isTesla) chainTeslaFrom(z, msg.dmg * 0.72, msg.chainCount, msg.chainRange, new Set([z]));
+                }
+            } else if (msg.a === 'tracer') {
+                spawnTracer(new THREE.Vector3(...msg.from), new THREE.Vector3(...msg.to), msg.color);
+                SFX.shoot(msg.wid || 'pistol');
+                Net.broadcast({ t: 'fx', list: [{ k: 'tracer', from: msg.from, to: msg.to, color: msg.color, wid: msg.wid }] });
+            } else if (msg.a === 'repair') {
+                const e = state.entries.find((item) => item.id === msg.entryId);
+                if (e && e.planks < e.maxPlanks) {
+                    e.planks = Math.min(e.maxPlanks, e.planks + (msg.mult || 1));
+                    syncEntryMeshes(e);
+                    rebuildGridCosts();
+                    SFX.repair();
+                }
+            } else if (msg.a === 'repairAll') {
+                for (const e of state.entries) { e.planks = e.maxPlanks; syncEntryMeshes(e); }
+                rebuildGridCosts();
+                SFX.repair();
+            } else if (msg.a === 'crate') {
+                const c = state.crates[msg.idx];
+                if (c) {
+                    state.crates.splice(msg.idx, 1);
+                    dynamicGroup.remove(c.mesh);
+                    SFX.crateOpen();
+                    Net.sendTo(peerId, { t: 'fx', list: [{ k: 'crateReward' }] });
+                }
+            } else if (msg.a === 'generator') {
+                state.generatorCd = 20;
+                SFX.shockwave();
+                const gen = MAP_DATA.furniture.find((f) => f.kind === 'generator');
+                if (gen) {
+                    const gx = (gen.x1 + gen.x2) / 2;
+                    const gz = (gen.z1 + gen.z2) / 2;
+                    for (const z of [...state.zombies]) {
+                        if (!isInsideHouse(z.x, z.z) || Math.hypot(z.x - gx, z.z - gz) < 12) {
+                            z.stunTimer = 2.5;
+                            spawnLightningArc(new THREE.Vector3(gx, 1.5, gz), new THREE.Vector3(z.x, 1.2, z.z), 0x38bdf8);
+                            damageZombie(z, 110, false, null, 0, 'Jeneratör');
+                        }
+                    }
+                }
+            } else if (msg.a === 'throw') {
+                const mesh = new THREE.Mesh(
+                    new THREE.SphereGeometry(0.11, 10, 10),
+                    new THREE.MeshStandardMaterial({ color: msg.kind === 'grenade' ? 0x3f6212 : 0xea580c })
+                );
+                mesh.position.set(...msg.pos);
+                dynamicGroup.add(mesh);
+                state.projectiles.push({ kind: msg.kind, mesh, vx: msg.vel[0], vy: msg.vel[1], vz: msg.vel[2], fuse: 1.45 });
+            } else if (msg.a === 'turret') {
+                const mesh = cloneModel(models.turret, false);
+                mesh.position.set(msg.x, 0, msg.z);
+                dynamicGroup.add(mesh);
+                const head = mesh.getObjectByName('TurretHead') || mesh;
+                state.turrets.push({ x: msg.x, z: msg.z, mesh, head, ammo: 95 + (msg.bonusAmmo || 0), maxAmmo: 95 + (msg.bonusAmmo || 0), fireCd: 0 });
+            } else if (msg.a === 'ability') {
+                if (msg.classId === 'pyro') {
+                    for (let a = 0; a < 4; a++) {
+                        const ang = msg.yaw + (a * Math.PI) / 2;
+                        spawnFirePool(msg.x + Math.sin(ang) * 2.4, msg.z + Math.cos(ang) * 2.4, 2.8, 6.5);
+                    }
+                    SFX.molotovBreak();
+                } else if (msg.classId === 'engineer') {
+                    SFX.shockwave();
+                    for (const z of [...state.zombies]) {
+                        const d = Math.hypot(z.x - msg.x, z.z - msg.z);
+                        if (d <= 5.5) {
+                            z.stunTimer = 2.6;
+                            spawnLightningArc(new THREE.Vector3(msg.x, 1.2, msg.z), new THREE.Vector3(z.x, 1.2, z.z));
+                            damageZombie(z, 95, false, null, 0, 'Şok');
+                        }
+                    }
+                    for (const t of state.turrets) t.ammo = t.maxAmmo;
+                }
+            }
+        });
+
+        // Client receives Host FX broadcasts
+        Net.on('fx', (list) => {
+            for (const fx of list) {
+                if (fx.k === 'tracer') {
+                    spawnTracer(new THREE.Vector3(...fx.from), new THREE.Vector3(...fx.to), fx.color);
+                } else if (fx.k === 'hurt') {
+                    damagePlayer(fx.dmg);
+                } else if (fx.k === 'kill') {
+                    state.kills++;
+                    state.scrap += fx.scrap || 15;
+                    state.score += fx.score || 100;
+                    spawnParticles(new THREE.Vector3(fx.x, 1.1, fx.z), fx.type === 'exploder' ? 0x6ee7b7 : 0x991b1b, 12, 5.0, 0.5);
+                    spawnBloodDecal(fx.x, fx.z, fx.isBoss ? 1.8 : 1.0);
+                    SFX.zombieDie(fx.isBoss);
+                    if (fx.isBoss) addKillFeed('KASAP öldürüldü', true);
+                    updateHud();
+                } else if (fx.k === 'wave') {
+                    SFX.waveStart();
+                    if (fx.isBloodMoon) SFX.bossRoar();
+                    if (state.player.downed) {
+                        state.player.downed = false;
+                        state.player.hp = Math.ceil(state.player.maxHp * 0.5);
+                    }
+                    showWaveBanner(
+                        fx.isBloodMoon ? `KANLI AY — DALGA ${fx.wave}` : `DALGA ${fx.wave}`,
+                        fx.isBloodMoon ? 'KASAP YAKLAŞIYOR' : `${fx.total} düşman`
+                    );
+                } else if (fx.k === 'waveClear') {
+                    SFX.waveClear();
+                    state.scrap += fx.bonus || 50;
+                    showWaveBanner(`DALGA ${fx.wave} BİTTİ`, '[B] Tezgah');
+                    updateHud();
+                } else if (fx.k === 'crateReward') {
+                    SFX.crateOpen();
+                    const p = state.player;
+                    const curW = WEAPONS_DATA[p.activeWeapon];
+                    p.ammo[p.activeWeapon].reserve = Math.min(curW.reserveMax, p.ammo[p.activeWeapon].reserve + curW.magSize * 2);
+                    p.hp = Math.min(p.maxHp, p.hp + 25);
+                    p.grenades++;
+                    state.scrap += 65;
+                    state.score += 100;
+                    addKillFeed('+65 Hurda, +25 Can, cephane', true);
+                    updateHud();
+                }
+            }
+        });
     }
 
     // ---------------------------------------------------------
