@@ -1,0 +1,7 @@
+# Unreferenced source textures (already embedded inside assets/models/*.glb)
+assets/textures/*.png
+!assets/textures/oak_floor_albedo.png
+!assets/textures/oak_floor_normal.png
+!assets/textures/oak_floor_roughness.png
+.DS_Store
+Thumbs.db
